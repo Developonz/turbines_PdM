@@ -69,8 +69,7 @@ RUL_OPTIONS = [
 def render_table():
     conf = load_admin_config()
     models = sorted([f for f in os.listdir(MODELS_DIR) if f.endswith(('.keras', '.h5', '.joblib', '.pkl')) and not f.startswith('scaler_')])
-    scalers = sorted([f for f in os.listdir(MODELS_DIR) if f.endswith(('.joblib', '.pkl')) and f.startswith('scaler_')])
-    datasets = sorted([f for f in os.listdir(DATA_DIR) if f.endswith('.parquet')])
+    # Scalers и Datasets больше не нужны для выбора!
     
     rows = []
     for code, info in conf.items():
@@ -78,9 +77,7 @@ def render_table():
             html.Td(html.B(code, style={'color': '#00d2be'}), className="col-id"),
             html.Td(dbc.Input(value=info.get('name', ''), id={'type': 'ed-name', 'index': code}, size="sm"), className="col-name"),
             html.Td(dcc.Dropdown(options=models, value=info.get('model'), id={'type': 'ed-model', 'index': code}, clearable=True), className="col-model"),
-            html.Td(dcc.Dropdown(options=scalers, value=info.get('scaler'), id={'type': 'ed-scaler', 'index': code}, clearable=True), className="col-scaler"),
-            html.Td(dcc.Dropdown(options=datasets, value=info.get('dataset'), id={'type': 'ed-dataset', 'index': code}, clearable=True), className="col-dataset"),
-            # ВЫБОР RUL СТРАТЕГИИ
+            # УБРАЛИ КОЛОНКИ SCALER И DATASET
             html.Td(dcc.Dropdown(options=RUL_OPTIONS, value=info.get('rul_method', 'linear'), id={'type': 'ed-rul', 'index': code}, clearable=False), className="col-rul"),
             html.Td(html.Div(dbc.Checklist(options=[{"label": "", "value": 1}], value=[1] if info.get('enabled') else [], 
                                          id={'type': 'ed-on', 'index': code}, switch=True), className="switch-col"), className="col-on"),
@@ -92,8 +89,7 @@ def render_table():
             html.Th("ID", className="col-id"),
             html.Th("Агрегат", className="col-name"),
             html.Th("Модель", className="col-model"),
-            html.Th("Скейлер", className="col-scaler"),
-            html.Th("Датасет", className="col-dataset"),
+            # УБРАЛИ ЗАГОЛОВКИ
             html.Th("Метод RUL", className="col-rul"),
             html.Th("Вкл", className="col-on"),
             html.Th("", className="col-action")
@@ -103,8 +99,7 @@ def render_table():
             html.Td(dbc.Input(id="add-id", placeholder="ID", size="sm"), className="col-id"),
             html.Td(dbc.Input(id="add-name", placeholder="Название", size="sm"), className="col-name"),
             html.Td(dcc.Dropdown(id="add-model", options=models, placeholder="Модель..."), className="col-model"),
-            html.Td(dcc.Dropdown(id="add-scaler", options=scalers, placeholder="Скейлер..."), className="col-scaler"),
-            html.Td(dcc.Dropdown(id="add-dataset", options=datasets, placeholder="Данные..."), className="col-dataset"),
+            # УБРАЛИ INPUTS
             html.Td(dcc.Dropdown(id="add-rul", options=RUL_OPTIONS, value="linear", clearable=False), className="col-rul"),
             html.Td(html.Div(dbc.Checklist(options=[{"label": "", "value": 1}], value=[1], id="add-on", switch=True), className="switch-col"), className="col-on"),
             html.Td(dbc.Button(html.I(className="fas fa-plus"), color="success", id="btn-add", size="sm", className="btn-icon"), className="col-action")
@@ -174,26 +169,22 @@ def handle_logout(n): return False
     Input("btn-save", "n_clicks"),
     [State({'type': 'ed-name', 'index': ALL}, 'value'), 
      State({'type': 'ed-model', 'index': ALL}, 'value'),
-     State({'type': 'ed-scaler', 'index': ALL}, 'value'),
-     State({'type': 'ed-dataset', 'index': ALL}, 'value'), 
-     State({'type': 'ed-rul', 'index': ALL}, 'value'), # <-- Добавлено RUL
+     # Убрали Scaler и Dataset из State
+     State({'type': 'ed-rul', 'index': ALL}, 'value'),
      State({'type': 'ed-on', 'index': ALL}, 'value'),
      State({'type': 'ed-name', 'index': ALL}, 'id')],
     prevent_initial_call=True
 )
-def save_all(n, names, models, scalers, datasets, ruls, ons, ids):
+def save_all(n, names, models, ruls, ons, ids):
     if not n: return no_update, no_update
     new_conf = {}
     for i in range(len(ids)):
         code = ids[i]['index']
-        is_enabled = 1 in ons[i]
         new_conf[code] = {
             "name": names[i], 
             "model": models[i], 
-            "scaler": scalers[i], 
-            "dataset": datasets[i], 
-            "rul_method": ruls[i], # <-- Сохраняем в конфиг
-            "enabled": is_enabled
+            "rul_method": ruls[i],
+            "enabled": 1 in ons[i]
         }
     save_admin_config(new_conf)
     return render_table(), dbc.Alert("Сохранено", color="success", duration=2000)
@@ -202,14 +193,14 @@ def save_all(n, names, models, scalers, datasets, ruls, ons, ids):
     Output("table-container", "children", allow_duplicate=True),
     Input("btn-add", "n_clicks"),
     [State("add-id", "value"), State("add-name", "value"), 
-     State("add-model", "value"), State("add-scaler", "value"),
-     State("add-dataset", "value"), State("add-rul", "value"), State("add-on", "value")],
+     State("add-model", "value"), 
+     State("add-rul", "value"), State("add-on", "value")],
     prevent_initial_call=True
 )
-def add_entry(n, nid, nname, nmod, nscal, ndat, nrul, non):
+def add_entry(n, nid, nname, nmod, nrul, non):
     if not nid or not n: return no_update
     conf = load_admin_config()
-    conf[nid] = {"name": nname or nid, "model": nmod, "scaler": nscal, "dataset": ndat, "rul_method": nrul or 'linear', "enabled": 1 in non}
+    conf[nid] = {"name": nname or nid, "model": nmod, "rul_method": nrul or 'linear', "enabled": 1 in non}
     save_admin_config(conf)
     return render_table()
 
