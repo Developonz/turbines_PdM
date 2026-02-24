@@ -8,24 +8,21 @@ from config import get_model_path, get_scaler_path
 from rul_models import get_rul_model
 
 class PredictionEngine:
-    def __init__(self, model_file: str, scaler_file: str):
+    def __init__(self, model_file: str, scaler_file: str, rul_method: str = "linear"):
         """
-        Инициализация движка под конкретную модель.
-        Параметры инференса теперь принадлежат объекту, а не глобальному конфигу.
+        Инициализация движка под конкретную модель и метод экстраполяции.
         """
         self.model = None
         self.scaler = None
         self.expected_cols = []
         
-        # --- Гиперпараметры модели (Пока хардкод, позже из metadata.json) ---
         self.window_size = 24
         self.ewma_span = 24
-        self.failure_threshold = 0.05  # Базовый порог из этапа обучения
+        self.failure_threshold = 0.05
         
-        # Инициализируем математическую стратегию для RUL
-        # Здесь мы можем легко переключить "linear" на "exponential"
+        # --- ИНИЦИАЛИЗАЦИЯ RUL ИЗ АДМИНКИ ---
         self.rul_strategy = get_rul_model(
-            method_name="linear", 
+            method_name=rul_method, 
             lookback=6, 
             forecast_step=12, 
             confidence_thr=98.0
@@ -173,9 +170,12 @@ class PredictionEngine:
 
 # --- ФАБРИКА С КЭШИРОВАНИЕМ В ОПЕРАТИВНОЙ ПАМЯТИ ---
 @lru_cache(maxsize=5)
-def get_cached_engine(model_file: str, scaler_file: str) -> PredictionEngine:
+def get_cached_engine(model_file: str, scaler_file: str, rul_method: str = "linear") -> PredictionEngine:
     """
-    Гарантирует, что модель загрузится в оперативную память только 1 раз.
+    Кэширует модель.
+    ВАЖНО: rul_method стал частью ключа кэширования! 
+    Если админ поменяет метод RUL в панели, создастся новый инстанс с новой формулой,
+    без перезапуска сервера!
     """
-    print(f"[CACHE] Initializing PredictionEngine for: {model_file} | {scaler_file}")
-    return PredictionEngine(model_file, scaler_file)
+    print(f"[CACHE] Initializing PredictionEngine for: {model_file} | {scaler_file} | RUL: {rul_method}")
+    return PredictionEngine(model_file, scaler_file, rul_method)

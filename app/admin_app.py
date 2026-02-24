@@ -35,9 +35,10 @@ app.index_string = '''
             /* ГЕОМЕТРИЯ ТАБЛИЦЫ */
             .col-id { width: 60px; color: #00d2be !important; font-weight: bold; }
             .col-name { width: auto; } 
-            .col-model { width: 220px; }
-            .col-scaler { width: 220px; } /* НОВАЯ КОЛОНКА */
-            .col-dataset { width: 250px; } 
+            .col-model { width: 180px; }
+            .col-scaler { width: 180px; }
+            .col-dataset { width: 200px; } 
+            .col-rul { width: 140px; } /* НОВАЯ КОЛОНКА ДЛЯ RUL */
             .col-on { width: 50px; text-align: center; }
             .col-action { width: 50px; text-align: center; }
 
@@ -60,11 +61,15 @@ app.index_string = '''
 </html>
 '''
 
+RUL_OPTIONS = [
+    {'label': 'Линейный', 'value': 'linear'},
+    {'label': 'Экспонента', 'value': 'exponential'}
+]
+
 def render_table():
     conf = load_admin_config()
-    # Фильтруем файлы
-    models = sorted([f for f in os.listdir(MODELS_DIR) if f.endswith(('.keras', '.h5'))])
-    scalers = sorted([f for f in os.listdir(MODELS_DIR) if f.endswith(('.joblib', '.pkl'))])
+    models = sorted([f for f in os.listdir(MODELS_DIR) if f.endswith(('.keras', '.h5', '.joblib', '.pkl')) and not f.startswith('scaler_')])
+    scalers = sorted([f for f in os.listdir(MODELS_DIR) if f.endswith(('.joblib', '.pkl')) and f.startswith('scaler_')])
     datasets = sorted([f for f in os.listdir(DATA_DIR) if f.endswith('.parquet')])
     
     rows = []
@@ -73,9 +78,10 @@ def render_table():
             html.Td(html.B(code, style={'color': '#00d2be'}), className="col-id"),
             html.Td(dbc.Input(value=info.get('name', ''), id={'type': 'ed-name', 'index': code}, size="sm"), className="col-name"),
             html.Td(dcc.Dropdown(options=models, value=info.get('model'), id={'type': 'ed-model', 'index': code}, clearable=True), className="col-model"),
-            # ВЫБОР СКЕЙЛЕРА
-            html.Td(dcc.Dropdown(options=scalers, value=info.get('scaler'), id={'type': 'ed-scaler', 'index': code}, clearable=True, placeholder="Скейлер..."), className="col-scaler"),
+            html.Td(dcc.Dropdown(options=scalers, value=info.get('scaler'), id={'type': 'ed-scaler', 'index': code}, clearable=True), className="col-scaler"),
             html.Td(dcc.Dropdown(options=datasets, value=info.get('dataset'), id={'type': 'ed-dataset', 'index': code}, clearable=True), className="col-dataset"),
+            # ВЫБОР RUL СТРАТЕГИИ
+            html.Td(dcc.Dropdown(options=RUL_OPTIONS, value=info.get('rul_method', 'linear'), id={'type': 'ed-rul', 'index': code}, clearable=False), className="col-rul"),
             html.Td(html.Div(dbc.Checklist(options=[{"label": "", "value": 1}], value=[1] if info.get('enabled') else [], 
                                          id={'type': 'ed-on', 'index': code}, switch=True), className="switch-col"), className="col-on"),
             html.Td(dbc.Button(html.I(className="fas fa-trash-alt"), color="danger", size="sm", className="btn-icon", id={'type': 'btn-del', 'index': code}), className="col-action")
@@ -85,9 +91,10 @@ def render_table():
         html.Thead(html.Tr([
             html.Th("ID", className="col-id"),
             html.Th("Агрегат", className="col-name"),
-            html.Th("Модель (.keras)", className="col-model"),
-            html.Th("Скейлер (.joblib)", className="col-scaler"),
+            html.Th("Модель", className="col-model"),
+            html.Th("Скейлер", className="col-scaler"),
             html.Th("Датасет", className="col-dataset"),
+            html.Th("Метод RUL", className="col-rul"),
             html.Th("Вкл", className="col-on"),
             html.Th("", className="col-action")
         ])),
@@ -98,6 +105,7 @@ def render_table():
             html.Td(dcc.Dropdown(id="add-model", options=models, placeholder="Модель..."), className="col-model"),
             html.Td(dcc.Dropdown(id="add-scaler", options=scalers, placeholder="Скейлер..."), className="col-scaler"),
             html.Td(dcc.Dropdown(id="add-dataset", options=datasets, placeholder="Данные..."), className="col-dataset"),
+            html.Td(dcc.Dropdown(id="add-rul", options=RUL_OPTIONS, value="linear", clearable=False), className="col-rul"),
             html.Td(html.Div(dbc.Checklist(options=[{"label": "", "value": 1}], value=[1], id="add-on", switch=True), className="switch-col"), className="col-on"),
             html.Td(dbc.Button(html.I(className="fas fa-plus"), color="success", id="btn-add", size="sm", className="btn-icon"), className="col-action")
         ]))
@@ -136,7 +144,7 @@ app.layout = html.Div([
                     html.Div(id="alert-out", className="mt-3")
                 ])
             ], className="admin-card shadow-lg mt-5 fade-in")
-        ], style={'maxWidth': '1450px'})
+        ], style={'maxWidth': '1550px'}) # Слегка расширили контейнер для новой колонки
     ], style={'display': 'none'})
 ])
 
@@ -161,19 +169,19 @@ def toggle_view(is_auth):
 @app.callback(Output('auth-state', 'data', allow_duplicate=True), Input('logout-btn', 'n_clicks'), prevent_initial_call=True)
 def handle_logout(n): return False
 
-# Сохранение (добавлено ed-scaler)
 @app.callback(
     [Output("table-container", "children", allow_duplicate=True), Output("alert-out", "children")],
     Input("btn-save", "n_clicks"),
     [State({'type': 'ed-name', 'index': ALL}, 'value'), 
      State({'type': 'ed-model', 'index': ALL}, 'value'),
-     State({'type': 'ed-scaler', 'index': ALL}, 'value'), # <--
+     State({'type': 'ed-scaler', 'index': ALL}, 'value'),
      State({'type': 'ed-dataset', 'index': ALL}, 'value'), 
+     State({'type': 'ed-rul', 'index': ALL}, 'value'), # <-- Добавлено RUL
      State({'type': 'ed-on', 'index': ALL}, 'value'),
      State({'type': 'ed-name', 'index': ALL}, 'id')],
     prevent_initial_call=True
 )
-def save_all(n, names, models, scalers, datasets, ons, ids):
+def save_all(n, names, models, scalers, datasets, ruls, ons, ids):
     if not n: return no_update, no_update
     new_conf = {}
     for i in range(len(ids)):
@@ -184,24 +192,24 @@ def save_all(n, names, models, scalers, datasets, ons, ids):
             "model": models[i], 
             "scaler": scalers[i], 
             "dataset": datasets[i], 
+            "rul_method": ruls[i], # <-- Сохраняем в конфиг
             "enabled": is_enabled
         }
     save_admin_config(new_conf)
     return render_table(), dbc.Alert("Сохранено", color="success", duration=2000)
 
-# Добавление (добавлено add-scaler)
 @app.callback(
     Output("table-container", "children", allow_duplicate=True),
     Input("btn-add", "n_clicks"),
     [State("add-id", "value"), State("add-name", "value"), 
-     State("add-model", "value"), State("add-scaler", "value"), # <--
-     State("add-dataset", "value"), State("add-on", "value")],
+     State("add-model", "value"), State("add-scaler", "value"),
+     State("add-dataset", "value"), State("add-rul", "value"), State("add-on", "value")],
     prevent_initial_call=True
 )
-def add_entry(n, nid, nname, nmod, nscal, ndat, non):
+def add_entry(n, nid, nname, nmod, nscal, ndat, nrul, non):
     if not nid or not n: return no_update
     conf = load_admin_config()
-    conf[nid] = {"name": nname or nid, "model": nmod, "scaler": nscal, "dataset": ndat, "enabled": 1 in non}
+    conf[nid] = {"name": nname or nid, "model": nmod, "scaler": nscal, "dataset": ndat, "rul_method": nrul or 'linear', "enabled": 1 in non}
     save_admin_config(conf)
     return render_table()
 

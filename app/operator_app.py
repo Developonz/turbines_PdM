@@ -219,7 +219,11 @@ def update_dashboard(idx, blur_event, agg_code):
     try:
         # ЗАПРАШИВАЕМ ИЗ КЭША
         df = load_cached_dataset(conf['dataset'])
-        engine = get_cached_engine(conf['model'], conf.get('scaler', ''))
+        engine = get_cached_engine(
+            conf['model'], 
+            conf.get('scaler', ''), 
+            conf.get('rul_method', 'linear')  
+        )
     except Exception as e:
         print(f"[ERROR] Engine/Data load failed in update_dashboard: {e}")
         return [no_update] * 10
