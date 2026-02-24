@@ -5,6 +5,7 @@ import joblib
 from functools import lru_cache
 
 from config import get_model_path, get_scaler_path
+from rul_models import get_rul_model
 
 class PredictionEngine:
     def __init__(self, model_file: str, scaler_file: str):
@@ -16,13 +17,19 @@ class PredictionEngine:
         self.scaler = None
         self.expected_cols = []
         
-        # --- Гиперпараметры модели (Пока хардкод, в Этапе 2 будем брать из metadata.json) ---
+        # --- Гиперпараметры модели (Пока хардкод, позже из metadata.json) ---
         self.window_size = 24
         self.ewma_span = 24
         self.failure_threshold = 0.05  # Базовый порог из этапа обучения
-        self.rul_lookback = 6
-        self.rul_confidence_thr = 98.0
-        self.forecast_step = 12
+        
+        # Инициализируем математическую стратегию для RUL
+        # Здесь мы можем легко переключить "linear" на "exponential"
+        self.rul_strategy = get_rul_model(
+            method_name="linear", 
+            lookback=6, 
+            forecast_step=12, 
+            confidence_thr=98.0
+        )
 
         self._load_system(model_file, scaler_file)
 
@@ -82,7 +89,6 @@ class PredictionEngine:
             df = df[self.expected_cols]
             
             # Безопасная импутация (заполнение пропусков)
-            # ffill - берет предыдущее значение, bfill - следующее (если начало), fillna(0) - крайний фоллбэк
             df = df.ffill().bfill().fillna(0.0)
         
         return self.scaler.transform(df)
@@ -126,35 +132,22 @@ class PredictionEngine:
 
     def get_rul(self, hi_history: list):
         """
-        Экстраполяция остаточного ресурса.
-        В Этапе 2 мы заменим эту логику на паттерн Strategy (выбор метода из админки).
+        Делегируем расчет RUL нашей математической стратегии.
+        Форматируем вывод для фронтенда.
         """
-        if len(hi_history) < self.rul_lookback: 
+        ttf_hours, forecast_curve = self.rul_strategy.predict(hi_history)
+        
+        # Если данных мало или ошибка математики
+        if np.isnan(ttf_hours):
             return "Анализ...", []
-        
-        curr = hi_history[-1]
-        if curr > self.rul_confidence_thr: 
-            return "> 720 ч.", []
-        
-        y_s = np.array(hi_history[-self.rul_lookback:])
-        x_s = np.arange(len(y_s))
-        
-        try: 
-            slope, inter = np.polyfit(x_s, y_s, 1)
-        except: 
-            return "Ошибка", []
-        
-        if slope >= -0.05:
-            fx = np.arange(len(y_s), len(y_s) + self.forecast_step)
-            return "> 720 ч.", slope * fx + inter
             
-        time_to_0 = -curr / slope
-        rul_val = "> 720 ч." if time_to_0 > 720 else (f"{int(time_to_0)} ч." if time_to_0 >= 1 else "< 1 ч.")
-        
-        steps = min(int(time_to_0) + 5, self.forecast_step)
-        fx = np.arange(len(y_s), len(y_s) + steps)
-        
-        return rul_val, np.maximum(slope * fx + inter, 0)
+        # Если оборудование в порядке (или линия уходит вверх)
+        if np.isinf(ttf_hours) or ttf_hours > 720:
+            return "> 720 ч.", forecast_curve
+            
+        # Форматирование опасного состояния
+        rul_val = f"{int(ttf_hours)} ч." if ttf_hours >= 1 else "< 1 ч."
+        return rul_val, forecast_curve
 
     def get_diagnostics(self, row_data_raw: pd.DataFrame, pred_row_scaled: np.ndarray):
         """
@@ -182,7 +175,7 @@ class PredictionEngine:
 @lru_cache(maxsize=5)
 def get_cached_engine(model_file: str, scaler_file: str) -> PredictionEngine:
     """
-    Гарантирует, что модель (весящая сотни МБ) загрузится в оперативную память только 1 раз.
+    Гарантирует, что модель загрузится в оперативную память только 1 раз.
     """
     print(f"[CACHE] Initializing PredictionEngine for: {model_file} | {scaler_file}")
     return PredictionEngine(model_file, scaler_file)
