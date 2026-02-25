@@ -3,6 +3,8 @@ from dash import dcc, html, Input, Output, State, callback_context, no_update
 import dash_bootstrap_components as dbc
 import pandas as pd
 import os
+import logging
+import traceback
 from pathlib import Path
 
 # Импорты внутренних модулей
@@ -264,6 +266,7 @@ def update_ui(idx, agg_code):
             rul_str, forecast_y = engine.get_rul(all_hi_values)
 
         # 5. Диагностика (локализация ошибки)
+        # ИСПРАВЛЕНИЕ: Теперь корректно пропускаем модели без предикта (iForest)
         diag_df = pd.DataFrame()
         if preds is not None:
             last_row_real = model_input_df.iloc[[-1]]
@@ -288,7 +291,9 @@ def update_ui(idx, agg_code):
             curr_time_str
         )
     except Exception as e:
-        print(f"[CRITICAL UI ERROR] {e}")
+        # ИСПРАВЛЕНИЕ: Логируем подробности, чтобы приложение не "умирало молча"
+        logging.error(f"[CRITICAL UI ERROR] {e}")
+        logging.error(traceback.format_exc())
         return [no_update] * 10
 
 if __name__ == '__main__':

@@ -5,6 +5,8 @@ import os
 import json
 from werkzeug.security import check_password_hash
 from config import MODELS_DIR, DATA_DIR, load_admin_config, save_admin_config, PWD_HASH, SECRET_KEY
+from rul_models import get_available_rul_methods
+
 
 app = dash.Dash(__name__, 
     external_stylesheets=[
@@ -35,10 +37,8 @@ app.index_string = '''
             /* ГЕОМЕТРИЯ ТАБЛИЦЫ */
             .col-id { width: 60px; color: #00d2be !important; font-weight: bold; }
             .col-name { width: auto; } 
-            .col-model { width: 180px; }
-            .col-scaler { width: 180px; }
-            .col-dataset { width: 200px; } 
-            .col-rul { width: 140px; } /* НОВАЯ КОЛОНКА ДЛЯ RUL */
+            .col-model { width: 250px; }
+            .col-rul { width: 400px; } 
             .col-on { width: 50px; text-align: center; }
             .col-action { width: 50px; text-align: center; }
 
@@ -61,10 +61,7 @@ app.index_string = '''
 </html>
 '''
 
-RUL_OPTIONS = [
-    {'label': 'Линейный', 'value': 'linear'},
-    {'label': 'Экспонента', 'value': 'exponential'}
-]
+RUL_OPTIONS = get_available_rul_methods()
 
 def render_table():
     conf = load_admin_config()

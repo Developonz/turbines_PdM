@@ -28,12 +28,16 @@ class PredictionEngine:
         self.dataset_file = None # Имя датасета для UI
         
         # 1. Загрузка метаданных (Sidecar pattern)
+        # Выполняем ПЕРЕД инициализацией RUL, чтобы знать ewma_span
         self._load_metadata(model_file)
         
         # 2. Инициализация стратегии RUL
+        # ИСПРАВЛЕНИЕ: динамический lookback, чтобы алгоритм не запаздывал за сглаживанием
+        dynamic_lookback = max(self.ewma_span * 2, 12)
+        
         self.rul_strategy = get_rul_model(
             method_name=rul_method,
-            lookback=6, 
+            lookback=dynamic_lookback, 
             forecast_step=12, 
             confidence_thr=98.0
         )
@@ -137,9 +141,9 @@ class PredictionEngine:
             # Оставляем только нужные в правильном порядке
             df = df[self.expected_cols]
             
-            # Безопасная импутация (заполнение пропусков)
-            # ffill/bfill для временных рядов лучше, чем 0
-            df = df.ffill().bfill().fillna(0.0)
+            # ИСПРАВЛЕНИЕ: Убран bfill(), чтобы избежать заглядывания в будущее (Data Leakage). 
+            # Оставляем ffill() и добиваем нулями (нуль после скейлинга обычно означает среднее)
+            df = df.ffill().fillna(0.0)
         
         return self.scaler.transform(df)
 
@@ -189,13 +193,14 @@ class PredictionEngine:
                         preds = reconst
                         mse_raw = np.mean(np.power(X - preds, 2), axis=1)
                     
-                    # Isolation Forest (Anomaly Score)
+                    # ИСПРАВЛЕНИЕ: Isolation Forest (Anomaly Score)
                     elif hasattr(self.model, 'score_samples'):
                         scores = self.model.score_samples(X)
-                        # score_samples возвращает отрицательные значения для аномалий
-                        # Инвертируем: чем меньше, тем больше ошибка
-                        mse_raw = -scores 
-                        preds = None # Нет реконструкции
+                        # score_samples: норма ~ 0.1, аномалия < 0.
+                        # Инвертируем и отсекаем отрицательные: теперь аномалия > 0, норма = 0.
+                        # Это позволяет использовать ту же математику порогов, что и для MSE.
+                        mse_raw = np.maximum(0, -scores) 
+                        preds = None # Нет реконструкции, это нормально
                     
                     # Keras Dense AE (Reconstruction Error)
                     else:
@@ -234,9 +239,9 @@ class PredictionEngine:
         ttf_hours, forecast_curve = self.rul_strategy.predict(hi_history)
         
         if np.isnan(ttf_hours): return "Анализ...", []
-        if np.isinf(ttf_hours) or ttf_hours > 720: return "> 720 ч.", forecast_curve
+        if np.isinf(ttf_hours) or ttf_hours > 720: return "> 720", forecast_curve
         
-        rul_val = f"{int(ttf_hours)} ч." if ttf_hours >= 1 else "< 1 ч."
+        rul_val = f"{int(ttf_hours)}" if ttf_hours >= 1 else "< 1"
         return rul_val, forecast_curve
 
     def get_diagnostics(self, row_data_raw: pd.DataFrame, pred_row_scaled: np.ndarray):
