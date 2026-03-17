@@ -5,10 +5,9 @@ models/
 notebooks/experiments_notebooks/
 notebooks/raw_data/
 notebooks/datasets_ready/
-notebooks/models_iter1/
-notebooks/models_iter2/
-notebooks/models_iter3/
+notebooks/models_v4/
 notebooks/infout/
+notebooks/old
 
 .env
 *.ipynb_checkpoints
