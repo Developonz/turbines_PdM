@@ -143,7 +143,6 @@ player = dbc.Card(
 app.layout = html.Div([
     dcc.Location(id='url', refresh=False),
 
-    # LocalStorage: переживает F5
     dcc.Store(id='idx-store',          storage_type='local', data=0),
     dcc.Store(id='selected-agg-store', storage_type='local'),
     dcc.Store(id='is-playing',         data=False),
@@ -154,7 +153,8 @@ app.layout = html.Div([
 ], className="app-container")
 
 
-# ── Служебная функция ────────────────────────────────────────────
+# ── Служебные функции ─────────────────────────────────────────────
+
 def get_meta_mtime(model_name: str) -> float:
     """Возвращает mtime файла .meta.json; при ошибке — 0."""
     try:
@@ -162,6 +162,22 @@ def get_meta_mtime(model_name: str) -> float:
         return os.path.getmtime(path) if path.exists() else 0.0
     except Exception:
         return 0.0
+
+
+def _build_engine(conf: dict):
+    """
+    Централизованная фабрика движка: читает все параметры из conf
+    и передаёт hi_method в get_cached_engine.
+
+    Использовать вместо прямых вызовов get_cached_engine во всех callback.
+    """
+    mtime = get_meta_mtime(conf['model'])
+    return get_cached_engine(
+        conf['model'],
+        conf.get('rul_method', 'linear'),
+        meta_mtime = mtime,
+        hi_method  = conf.get('hi_method', 'v1'),
+    )
 
 
 # ── Callbacks ─────────────────────────────────────────────────────
@@ -213,8 +229,7 @@ def handle_init_logic(n_clicks, agg_code, time_str, current_idx):
         return no_update
 
     try:
-        mtime  = get_meta_mtime(conf['model'])
-        engine = get_cached_engine(conf['model'], conf.get('rul_method', 'linear'), meta_mtime=mtime)
+        engine = _build_engine(conf)
         df     = load_cached_dataset(engine.dataset_file)
     except Exception:
         return no_update
@@ -225,7 +240,6 @@ def handle_init_logic(n_clicks, agg_code, time_str, current_idx):
         new_idx = get_index_by_time(df, time_str)
         return new_idx, False, True, stop_icon, "success"
 
-    # Смена агрегата или загрузка страницы — валидируем текущий индекс
     safe_idx = min(current_idx if current_idx else 0, len(df) - 1)
     return safe_idx, False, True, stop_icon, "success"
 
@@ -259,11 +273,9 @@ def player_logic(n, n_tgl, n_nxt, n_prv, idx, is_playing, agg_code):
                 [html.I(className="fas fa-play"), " ПРОДОЛЖИТЬ"])
         return idx, new_play, not new_play, icon, "warning" if new_play else "success"
 
-    # Определяем max_idx для безопасного ограничения
     conf = load_admin_config().get(agg_code, {})
     try:
-        mtime   = get_meta_mtime(conf['model'])
-        engine  = get_cached_engine(conf['model'], conf.get('rul_method', 'linear'), meta_mtime=mtime)
+        engine  = _build_engine(conf)
         df      = load_cached_dataset(engine.dataset_file)
         max_idx = len(df) - 1
     except Exception:
@@ -302,21 +314,13 @@ def update_ui(idx, agg_code):
 
     try:
         # 1. Движок и датасет
-        mtime  = get_meta_mtime(conf['model'])
-        engine = get_cached_engine(conf['model'], conf.get('rul_method', 'linear'), meta_mtime=mtime)
+        engine = _build_engine(conf)
         df     = load_cached_dataset(engine.dataset_file)
 
-        # model_lookback должен покрыть две независимые цели:
-        #   1. GRAPH_WINDOW_POINTS точек HI для отображения на графике
-        #   2. RUL_LOOKBACK точек HI для расчёта тренда деградации
-        #
-        # Берём max() из двух целей — тот, кто требует больше истории.
-        # Плюс window_size + ewma_span: это "стоимость" LSTM-окна и
-        # разогрева EWMA — они не дают полезного HI, а лишь "прогревают"
-        # модель перед первой надёжной точкой.
-        #
-        # Итог: model_input_df всегда длиннее и v_df, и RUL_LOOKBACK —
-        # никаких костылей, никаких дополнительных констант.
+        # model_lookback покрывает:
+        #   - GRAPH_WINDOW_POINTS точек для отображения
+        #   - RUL_LOOKBACK точек для расчёта тренда деградации
+        #   - window_size + ewma_span: «разогрев» LSTM и EWMA
         model_lookback = (
             engine.window_size
             + engine.ewma_span
@@ -328,48 +332,47 @@ def update_ui(idx, agg_code):
         hi_now, rul_str, forecast_y, preds = 100.0, "---", [], None
         full_hi = [100.0] * len(v_df)
 
-        # 3. Расчёт HI и RUL
+        # 2. Расчёт HI и RUL
         if len(model_input_df) >= engine.window_size:
             all_hi, preds = engine.calculate_hi_batch(model_input_df)
 
-            # Синхронизируем HI с видимым окном графика
             overlap = len(v_df)
             full_hi = all_hi[-overlap:] if len(all_hi) >= overlap else all_hi
             hi_now  = float(full_hi[-1])
 
             rul_str, forecast_y = engine.get_rul(all_hi)
 
-        # 4. Диагностика (не работает для iForest — preds=None)
+        # 3. Диагностика (недоступна для iForest — preds=None)
         diag_df = pd.DataFrame()
         if preds is not None:
             last_row_real = model_input_df.iloc[[-1]]
             last_pred     = preds[-1, -1, :] if preds.ndim == 3 else preds[-1].flatten()
             diag_df       = engine.get_diagnostics(last_row_real, last_pred)
 
-        # 5. Статус
+        # 4. Статус
         if hi_now < HI_CRITICAL_THR:
-            st_text, st_c = "КРИТИЧЕСКИ",   "text-danger"
+            st_text, st_c = "КРИТИЧЕСКИ",     "text-danger"
         elif hi_now < HI_WARNING_THR:
             st_text, st_c = "ПРЕДУПРЕЖДЕНИЕ", "text-warning"
         else:
-            st_text, st_c = "НОРМА",         "text-success"
+            st_text, st_c = "НОРМА",          "text-success"
 
-        # 6. Цвет RUL: жёлтый, если есть числовое значение (деградация идёт)
+        # 5. Цвет RUL
         rul_is_numeric = str(rul_str) not in ("---", "Анализ...", f"> {RUL_MAX_DISPLAY_HOURS}")
         rul_color_cls  = "text-warning" if rul_is_numeric else "text-white"
 
         curr_time_str = v_df.iloc[-1]['TimeValue'].strftime("%d.%m.%Y %H:%M")
 
-        fig_main           = visuals.create_main_graph(v_df, full_hi, forecast_y)
-        fig_diag, h_diag   = visuals.create_diag_graph(diag_df)
+        fig_main         = visuals.create_main_graph(v_df, full_hi, forecast_y)
+        fig_diag, h_diag = visuals.create_diag_graph(diag_df)
 
         return (
             fig_main,
             fig_diag,
             {'height': f'{h_diag}px', 'width': '100%'},
-            f"{hi_now:.0f}",          f"text-info mb-0",
-            str(rul_str),             f"{rul_color_cls} mb-0",
-            st_text,                  f"{st_c} mb-0",
+            f"{hi_now:.0f}",    "text-info mb-0",
+            str(rul_str),       f"{rul_color_cls} mb-0",
+            st_text,            f"{st_c} mb-0",
             curr_time_str,
         )
 

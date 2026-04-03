@@ -3,14 +3,14 @@ core_engine.py — PredictionEngine и фабрика с кэшем.
 
 Ключевые изменения:
   1. Нелинейный HI: HI = 100·(1−ratio)^α вместо 100·(1−ratio).
-     Кривая выпуклая: долго остаётся высокой, затем резко падает →
-     RUL-методы видят чётко выраженный нелинейный тренд.
-  2. iForest: нормировка скоров через IQR батча (или через iforest_norm_factor
-     из метаданных, если задан).
-  3. RUL инициализируется с forecast_step=RUL_FORECAST_HORIZON (240 ч),
-     а не захардкоженным 12.
-  4. lookback для RUL берётся из RUL_LOOKBACK (240), а не ewma_span*2.
-  5. confidence_thr из RUL_CONFIDENCE_THR.
+  2. iForest: нормировка скоров через IQR или iforest_norm_factor.
+  3. RUL: forecast_step=RUL_FORECAST_HORIZON, lookback=RUL_LOOKBACK.
+  4. model_type поддерживает явные имена: pca, iforest, dense, lstm.
+  5. Методы HI:
+       v1 — MSE + EWMA (стандарт, все типы моделей).
+       v2 — EWMA по вектору остатков, затем MSE (lstm/dense/pca).
+       v3 — расстояние Махаланобиса (только lstm/dense AE).
+     Для iForest всегда v1; для PCA v3 → фолбэк v1.
 """
 
 import numpy as np
@@ -34,10 +34,11 @@ from rul_models import get_rul_model
 
 
 class PredictionEngine:
-    def __init__(self, model_file: str, rul_method: str = "linear"):
+    def __init__(self, model_file: str, rul_method: str = "linear", hi_method: str = "v1"):
         """
         model_file — имя файла модели (относительно MODELS_DIR).
         rul_method — ключ из RUL_REGISTRY.
+        hi_method  — 'v1' | 'v2' | 'v3'.
         """
         self.model    = None
         self.scaler   = None
@@ -50,22 +51,31 @@ class PredictionEngine:
         self.failure_threshold   = 0.05
         self.meta_scaler: str | None    = None
         self.dataset_file: str | None   = None
-        # 95-й перцентиль аномальных скоров на train-данных (для iForest).
-        # Если задан в метаданных — используется для точной нормировки.
         self.iforest_norm_factor: float | None = None
+
+        self.hi_method = (hi_method or "v1").lower()
+
+        # ── Кэш Mahalanobis stats (v3) ────────────────────────────
+        # Вычисляются один раз из первого достаточного батча и больше
+        # не меняются. Это гарантирует, что эталон (μ, Σ) остаётся
+        # фиксированным независимо от того, откуда начинает оператор.
+        self._mahal_mu:            np.ndarray | None = None
+        self._mahal_cov_inv:       np.ndarray | None = None
+        self._mahal_md_p25:        float | None      = None
+        self._mahal_excess_failure: float | None     = None
 
         # 1. Метаданные
         self._load_metadata(model_file)
 
-        # 2. RUL-стратегия (все параметры из config, не хардкод)
+        # 2. RUL-стратегия
         self.rul_strategy = get_rul_model(
-            method_name   = rul_method,
-            lookback      = RUL_LOOKBACK,
-            forecast_step = RUL_FORECAST_HORIZON,
-            confidence_thr= RUL_CONFIDENCE_THR,
+            method_name    = rul_method,
+            lookback       = RUL_LOOKBACK,
+            forecast_step  = RUL_FORECAST_HORIZON,
+            confidence_thr = RUL_CONFIDENCE_THR,
         )
 
-        # 3. Скейлер: из метаданных или угадываем по имени файла модели
+        # 3. Скейлер
         final_scaler = self.meta_scaler
         if not final_scaler:
             final_scaler = f"scaler_{Path(model_file).stem}.joblib"
@@ -74,13 +84,19 @@ class PredictionEngine:
         # 4. Загрузка тяжёлых артефактов
         self._load_system(model_file, final_scaler)
 
-    # ── Загрузка метаданных (sidecar .meta.json) ──────────────────
+    # ── Метаданные ────────────────────────────────────────────────
     def _load_metadata(self, model_file: str):
+        _TYPE_MAP = {
+            'lstm': 'lstm', 'rnn': 'lstm', 'gru': 'lstm', 'seq': 'lstm',
+            'dense': 'dense',
+            'pca':   'pca',
+            'iforest': 'iforest', 'isolationforest': 'iforest',
+        }
         try:
             m_path = get_model_path(model_file)
             candidates = [
-                m_path.with_suffix('.meta.json'),              # model.meta.json
-                m_path.parent / (m_path.name + '.meta.json'), # model.keras.meta.json
+                m_path.with_suffix('.meta.json'),
+                m_path.parent / (m_path.name + '.meta.json'),
             ]
             meta_path = next((c for c in candidates if c.exists()), None)
 
@@ -88,18 +104,21 @@ class PredictionEngine:
                 with open(meta_path, 'r', encoding='utf-8') as f:
                     meta = json.load(f)
 
-                self.model_type          = meta.get('model_type', 'lstm').lower()
+                raw_type         = meta.get('model_type', 'lstm').lower()
+                self.model_type  = _TYPE_MAP.get(raw_type, raw_type)
+
                 self.window_size         = int(meta.get('window_size', 24))
                 self.ewma_span           = int(meta.get('ewma_span', 24))
                 self.failure_threshold   = float(meta.get('threshold', 0.05))
                 self.meta_scaler         = meta.get('scaler')
                 self.dataset_file        = meta.get('dataset')
-                self.iforest_norm_factor = meta.get('iforest_norm_factor')  # опционально
+                self.iforest_norm_factor = meta.get('iforest_norm_factor')
 
                 print(
                     f"[INFO] Metadata OK: {model_file} | "
                     f"type={self.model_type}, window={self.window_size}, "
-                    f"ewma={self.ewma_span}, threshold={self.failure_threshold}"
+                    f"ewma={self.ewma_span}, threshold={self.failure_threshold}, "
+                    f"hi_method={self.hi_method}"
                 )
             else:
                 print(f"[WARN] No metadata found for {model_file}. Using defaults.")
@@ -109,20 +128,35 @@ class PredictionEngine:
 
     # ── Загрузка модели и скейлера ────────────────────────────────
     def _load_system(self, model_file: str, scaler_file: str):
-        # Модель
         if model_file:
             try:
                 m_path = get_model_path(model_file)
                 if not m_path.exists():
                     print(f"[CRITICAL] Model file missing: {m_path}")
                 else:
-                    self.model = tf.keras.models.load_model(str(m_path), compile=False)
-                    print(f"[INFO] Model loaded: {model_file}")
+                    ext = Path(model_file).suffix.lower()
+                    if ext in ('.joblib', '.pkl'):
+                        self.model = joblib.load(str(m_path))
+                        # Duck-typing фолбэк если метаданных не было
+                        if self.model_type not in ('pca', 'iforest', 'dense', 'lstm'):
+                            if hasattr(self.model, 'score_samples'):
+                                self.model_type = 'iforest'
+                            elif hasattr(self.model, 'inverse_transform'):
+                                self.model_type = 'pca'
+                    else:
+                        self.model = tf.keras.models.load_model(str(m_path), compile=False)
+                        # Duck-typing фолбэк если метаданных не было
+                        if self.model_type not in ('lstm', 'dense'):
+                            try:
+                                inp = self.model.input_shape
+                                self.model_type = 'lstm' if len(inp) == 3 else 'dense'
+                            except Exception:
+                                pass
+                    print(f"[INFO] Model loaded: {model_file} (type={self.model_type})")
             except Exception as e:
                 print(f"[CRITICAL] Model load failed ({model_file}): {e}")
                 self.model = None
 
-        # Скейлер
         if scaler_file:
             s_path = get_scaler_path(scaler_file)
             if not s_path.exists():
@@ -134,10 +168,7 @@ class PredictionEngine:
                     self.expected_cols = list(self.scaler.feature_names_in_)
                 else:
                     self.expected_cols = []
-                    print(
-                        "[WARN] Scaler has no feature_names_in_. "
-                        "Fit scaler on DataFrame (not np.array) to enable sensor diagnostics."
-                    )
+                    print("[WARN] Scaler has no feature_names_in_.")
             except Exception as e:
                 print(f"[CRITICAL] Scaler load failed ({scaler_file}): {e}")
                 self.scaler = None
@@ -150,51 +181,145 @@ class PredictionEngine:
             return np.array([])
 
         df = data.copy()
-
         if self.expected_cols:
-            # Добиваем отсутствующие колонки NaN, берём нужные в правильном порядке
             for col in set(self.expected_cols) - set(df.columns):
                 df[col] = np.nan
             df = df[self.expected_cols]
-
-        # ffill — убираем пропуски без заглядывания в будущее; остаток → 0
         df = df.ffill().fillna(0.0)
         return self.scaler.transform(df)
 
     # ── iForest: нормировка скоров ────────────────────────────────
     def _normalize_iforest(self, inverted: np.ndarray) -> np.ndarray:
-        """
-        Приводит инвертированные iForest-скоры (≥ 0) к шкале, совместимой
-        с MSE-порогом (failure_threshold).
-
-        Приоритет:
-          1. iforest_norm_factor из метаданных — самый точный способ.
-             Значение = 95-й перцентиль скоров на НОРМАЛЬНЫХ train-данных.
-             Добавьте в .meta.json: "iforest_norm_factor": <число>.
-          2. Авто-оценка через IQR текущего батча.
-             Работает нормально, если батч не целиком аномальный.
-
-        После нормировки: «нормальный» скор → ~0, аномальный → > failure_threshold.
-        """
         if self.iforest_norm_factor and self.iforest_norm_factor > 1e-8:
-            # Точная нормировка: p95_train → failure_threshold
             return np.clip(
                 inverted / self.iforest_norm_factor * self.failure_threshold,
                 0.0, None
             )
-
-        # Авто-нормировка через IQR
         q25 = np.percentile(inverted, 25)
         q75 = np.percentile(inverted, 75)
         iqr = q75 - q25
-
         if iqr < 1e-8:
-            # Вырожденный случай: все скоры почти одинаковы
             return inverted
+        return np.maximum(0.0, (inverted - q25) / iqr) * self.failure_threshold
 
-        # «Нормальный» = ниже q25; аномальный = q25 + k*IQR
-        normalized = np.maximum(0.0, (inverted - q25) / iqr) * self.failure_threshold
-        return normalized
+    # ══════════════════════════════════════════════════════════════
+    # HI-методы: принимают residuals [N, F], возвращают list[float]
+    # ══════════════════════════════════════════════════════════════
+
+    def _hi_from_residuals_v1(self, residuals: np.ndarray) -> list:
+        """
+        v1 — MSE по строкам → EWMA сглаживание → нелинейный HI.
+        Стандартный метод для всех реконструирующих моделей.
+        """
+        mse_raw    = np.mean(np.square(residuals), axis=1)
+        mse_smooth = pd.Series(mse_raw).ewm(span=self.ewma_span, adjust=True).mean().values
+        thresh     = max(self.failure_threshold, 1e-9)
+        ratio      = np.clip(mse_smooth / thresh, 0.0, 1.0)
+        hi_arr     = 100.0 * np.power(1.0 - ratio, HI_ALPHA)
+        return list(np.clip(hi_arr, 0.0, 100.0))
+
+    def _apply_hi_v2_ewma(self, residuals: np.ndarray) -> list:
+        """
+        v2 — EWMA по каждому признаку вектора остатков, затем MSE.
+
+        Преимущество перед v1: устраняет разовые выбросы по отдельным сенсорам,
+        сохраняя чувствительность к устойчивым аномалиям.
+
+        Порог масштабируется на 1/span, потому что для белого шума с дисперсией σ²:
+          Var(EWMA_t) = σ² · α/(2−α) ≈ σ²/span  (α = 2/(span+1))
+        Без масштабирования здоровые данные давали бы завышенный HI.
+        """
+        span     = max(self.ewma_span, 1)
+        ewma_res = pd.DataFrame(residuals).ewm(span=span, adjust=True).mean().values
+        mse_ewma = np.mean(np.square(ewma_res), axis=1)
+        thresh   = max(self.failure_threshold / span, 1e-9)
+        ratio    = np.clip(mse_ewma / thresh, 0.0, 1.0)
+        hi_arr   = 100.0 * np.power(1.0 - ratio, HI_ALPHA)
+        return list(np.clip(hi_arr, 0.0, 100.0))
+
+    def _apply_hi_v3_mahal(self, residuals: np.ndarray) -> list:
+        """
+        v3 — расстояние Махаланобиса в пространстве остатков (только lstm/dense AE).
+
+        Статистики эталона (μ, Σ⁻¹, базовый MD, порог отказа) вычисляются
+        ОДИН РАЗ из первого достаточного батча и сохраняются на экземпляре
+        движка. Поскольку движок живёт в lru_cache, они остаются
+        фиксированными на всё время работы оператора — независимо от того,
+        с какой позиции начинает проигрывание.
+
+        Первый вызов:
+          - Нужно ≥ 2·F + 5 точек в батче.
+          - Эталон = первые N//2 строк (обычно здоровые данные из начала ряда).
+          - Регуляризация Тихонова: Σ_reg = Σ + tr_mean·1e-4·I.
+
+        Последующие вызовы:
+          - Stats берутся из кэша, не пересчитываются.
+
+        Фолбэк на v1:
+          - Первый вызов с нехваткой данных или вырожденной матрицей.
+          - Кэш остаётся None → фолбэк повторяется до первого успешного батча.
+        """
+        N, F    = residuals.shape
+        min_pts = 2 * F + 5
+
+        # ── Инициализация кэша (однократно) ──────────────────────
+        if self._mahal_mu is None:
+            if N < min_pts:
+                print(f"[WARN] v3: первый батч мал ({N}<{min_pts}), фолбэк на v1")
+                return self._hi_from_residuals_v1(residuals)
+
+            n_ref = max(N // 2, 2)
+            ref   = residuals[:n_ref]
+
+            mu      = ref.mean(axis=0)
+            cov     = np.cov(ref.T) if F > 1 else np.array([[np.var(ref)]])
+            tr_mean = np.trace(cov) / max(F, 1)
+            cov_reg = cov + tr_mean * 1e-4 * np.eye(F)
+
+            try:
+                cov_inv = np.linalg.inv(cov_reg)
+            except np.linalg.LinAlgError:
+                print("[WARN] v3: вырожденная матрица при инициализации, фолбэк на v1")
+                return self._hi_from_residuals_v1(residuals)
+
+            # Базовые MD на эталонном окне → 25-й перцентиль как «нулевая точка»
+            diff_ref    = ref - mu
+            md_ref      = np.sqrt(np.clip(
+                np.einsum('ij,jk,ik->i', diff_ref, cov_inv, diff_ref), 0.0, None
+            ))
+            md_p25      = float(np.percentile(md_ref, 25))
+            md_failure  = float(np.sqrt(F * self.failure_threshold / max(tr_mean, 1e-9)))
+            exc_failure = max(md_failure - md_p25, md_p25 * 0.1, 1e-9)
+
+            # Сохраняем в кэш экземпляра
+            self._mahal_mu             = mu
+            self._mahal_cov_inv        = cov_inv
+            self._mahal_md_p25         = md_p25
+            self._mahal_excess_failure = exc_failure
+            print(
+                f"[INFO] v3 Mahal stats cached: "
+                f"n_ref={n_ref}, md_p25={md_p25:.4f}, "
+                f"exc_failure={exc_failure:.4f}"
+            )
+
+        # ── Вычисление MD для всего батча ────────────────────────
+        diff      = residuals - self._mahal_mu            # [N, F]
+        md        = np.sqrt(np.clip(
+            np.einsum('ij,jk,ik->i', diff, self._mahal_cov_inv, diff),
+            0.0, None
+        ))
+        excess_md = np.maximum(0.0, md - self._mahal_md_p25)
+
+        excess_smooth = (
+            pd.Series(excess_md)
+            .ewm(span=self.ewma_span, adjust=True)
+            .mean()
+            .values
+        )
+
+        ratio  = np.clip(excess_smooth / self._mahal_excess_failure, 0.0, 1.0)
+        hi_arr = 100.0 * np.power(1.0 - ratio, HI_ALPHA)
+        return list(np.clip(hi_arr, 0.0, 100.0))
 
     # ── Основной инференс ─────────────────────────────────────────
     def calculate_hi_batch(self, df_data: pd.DataFrame):
@@ -214,12 +339,16 @@ class PredictionEngine:
             print(f"[ERROR] Preprocess failed: {e}")
             return [0.0] * len(df_data), None
 
-        preds   = None
-        mse_raw = np.zeros(len(scaled))
+        is_sequence = self.model_type in ('lstm', 'rnn', 'gru', 'seq')
+        is_pca      = self.model_type == 'pca'
+        is_iforest  = self.model_type == 'iforest'
+
+        preds     = None
+        residuals = None      # [N, F] для v1/v2/v3
+        hi_vals   = None
 
         # ── Ветвление по архитектуре ─────────────────────────────
-        if self.model_type in ('lstm', 'rnn', 'gru', 'seq'):
-            # Sequence-модели: 3D вход [Batch, Window, Features]
+        if is_sequence:
             if len(scaled) < self.window_size:
                 return [100.0] * len(df_data), None
 
@@ -227,57 +356,67 @@ class PredictionEngine:
                 scaled[i: i + self.window_size]
                 for i in range(len(scaled) - self.window_size + 1)
             ])
-            preds   = self.model.predict(X, verbose=0)
-            # MSE по последнему шагу в окне
-            mse_raw = np.mean(np.square(X[:, -1, :] - preds[:, -1, :]), axis=1)
+            preds     = self.model.predict(X, verbose=0)
+            residuals = X[:, -1, :] - preds[:, -1, :]   # [N_windows, F]
 
-        else:
-            # Point-модели: 2D вход [Batch, Features]
+        elif is_pca:
             X = scaled
             try:
-                if hasattr(self.model, 'inverse_transform'):
-                    # PCA: реконструкция через латентное пространство
-                    rec    = self.model.inverse_transform(self.model.transform(X))
-                    preds  = rec
-                    mse_raw = np.mean(np.square(X - rec), axis=1)
-
-                elif hasattr(self.model, 'score_samples'):
-                    # Isolation Forest: аномальность через score_samples
-                    raw_scores = self.model.score_samples(X)
-                    # score_samples: выше (менее отрицательный) = нормальнее.
-                    # Инвертируем: выше → аномальнее.
-                    inverted = np.maximum(0.0, -raw_scores)
-                    mse_raw  = self._normalize_iforest(inverted)
-                    preds    = None
-
-                else:
-                    # Keras Dense AE: реконструкция
-                    preds   = self.model.predict(X, verbose=0)
-                    mse_raw = np.mean(np.square(X - preds), axis=1)
-
+                rec       = self.model.inverse_transform(self.model.transform(X))
+                preds     = rec
+                residuals = X - rec
             except Exception as e:
-                print(f"[ERROR] Inference error: {e}")
+                print(f"[ERROR] PCA inference error: {e}")
                 return [0.0] * len(df_data), None
 
-        # ── Сглаживание EWMA ────────────────────────────────────
-        mse_smooth = pd.Series(mse_raw).ewm(span=self.ewma_span, adjust=True).mean().values
+        elif is_iforest:
+            X = scaled
+            try:
+                raw_scores = self.model.score_samples(X)
+                inverted   = np.maximum(0.0, -raw_scores)
+                mse_raw    = self._normalize_iforest(inverted)
+            except Exception as e:
+                print(f"[ERROR] iForest inference error: {e}")
+                return [0.0] * len(df_data), None
 
-        # ── Нелинейный Health Index ──────────────────────────────
-        # Формула: HI = 100 · (1 − ratio)^α, ratio = mse / threshold ∈ [0, 1]
-        #
-        # При α = 0.5 (из config.HI_ALPHA) кривая выпуклая:
-        #   - Лёгкая аномалия (ratio=0.25): HI = 86.6 %  (вместо 75 % при α=1)
-        #   - Умеренная      (ratio=0.50): HI = 70.7 %  (вместо 50 %)
-        #   - Тяжёлая        (ratio=0.75): HI = 50.0 %  (вместо 25 %)
-        #   - Отказ          (ratio=1.00): HI =  0.0 %
-        #
-        # Это даёт RUL-методам хорошо выраженный нелинейный тренд.
-        thresh = max(self.failure_threshold, 1e-9)
-        ratio  = np.clip(mse_smooth / thresh, 0.0, 1.0)
-        hi_arr = 100.0 * np.power(1.0 - ratio, HI_ALPHA)
-        hi_vals = list(np.clip(hi_arr, 0.0, 100.0))
+            # iForest: скоры ≠ остатки → v2/v3 неприменимы, всегда v1
+            if self.hi_method in ('v2', 'v3'):
+                print(f"[WARN] Метод {self.hi_method} недоступен для iForest, используется v1")
 
-        # ── Выравнивание длины (LSTM padding в начале) ───────────
+            mse_smooth = pd.Series(mse_raw).ewm(span=self.ewma_span, adjust=True).mean().values
+            thresh     = max(self.failure_threshold, 1e-9)
+            ratio      = np.clip(mse_smooth / thresh, 0.0, 1.0)
+            hi_arr     = 100.0 * np.power(1.0 - ratio, HI_ALPHA)
+            hi_vals    = list(np.clip(hi_arr, 0.0, 100.0))
+
+        else:
+            # Keras Dense AE
+            X = scaled
+            try:
+                preds     = self.model.predict(X, verbose=0)
+                residuals = X - preds
+            except Exception as e:
+                print(f"[ERROR] Dense AE inference error: {e}")
+                return [0.0] * len(df_data), None
+
+        # ── Маршрутизация на HI-метод (для реконструирующих моделей) ──
+        if residuals is not None and hi_vals is None:
+            hi_method = self.hi_method
+
+            # v3 недоступен для PCA: эталонное окно теряет смысл
+            # без временно́й структуры остатков
+            if hi_method == 'v3' and is_pca:
+                print("[WARN] v3 недоступен для PCA, фолбэк на v1")
+                hi_method = 'v1'
+
+            if hi_method == 'v2':
+                hi_vals = self._apply_hi_v2_ewma(residuals)
+            elif hi_method == 'v3':
+                hi_vals = self._apply_hi_v3_mahal(residuals)
+            else:
+                hi_vals = self._hi_from_residuals_v1(residuals)
+
+        # ── Выравнивание длины (LSTM padding в начале) ────────────
         padding_len = len(df_data) - len(hi_vals)
         if padding_len > 0:
             full_hi = [hi_vals[0]] * padding_len + hi_vals
@@ -286,12 +425,8 @@ class PredictionEngine:
 
         return full_hi, preds
 
-    # ── RUL (делегируем в стратегию) ──────────────────────────────
+    # ── RUL ───────────────────────────────────────────────────────
     def get_rul(self, hi_history: list) -> tuple:
-        """
-        Возвращает (rul_str, forecast_curve_list).
-        rul_str: строка для отображения ("150", "> 720", "Анализ...", "< 1").
-        """
         ttf_hours, forecast_curve = self.rul_strategy.predict(hi_history)
 
         if np.isnan(ttf_hours):
@@ -302,7 +437,7 @@ class PredictionEngine:
         rul_str = f"{int(ttf_hours)}" if ttf_hours >= 1.0 else "< 1"
         return rul_str, list(forecast_curve)
 
-    # ── Диагностика (локализация аномалии по сенсорам) ────────────
+    # ── Диагностика ───────────────────────────────────────────────
     def get_diagnostics(self, row_data_raw: pd.DataFrame, pred_row_scaled: np.ndarray) -> pd.DataFrame:
         if self.scaler is None or not self.expected_cols:
             return pd.DataFrame()
@@ -318,18 +453,18 @@ class PredictionEngine:
 
 
 # ── Фабрика с кэшем ───────────────────────────────────────────────
-@lru_cache(maxsize=5)
+@lru_cache(maxsize=10)
 def get_cached_engine(
     model_file: str,
     rul_method: str   = "linear",
     meta_mtime: float = 0.0,
+    hi_method:  str   = "v1",
 ) -> PredictionEngine:
     """
     Возвращает закэшированный PredictionEngine.
 
-    meta_mtime — mtime файла .meta.json. Изменился файл → другой mtime →
-    lru_cache создаёт новый движок вместо возврата старого из кэша.
-    Передавайте os.path.getmtime(meta_path) при каждом вызове.
+    meta_mtime — mtime .meta.json → изменился файл = новый движок.
+    hi_method  — входит в ключ кэша: разные методы = разные экземпляры.
     """
-    print(f"[CACHE] Init engine: {model_file} | RUL: {rul_method}")
-    return PredictionEngine(model_file, rul_method)
+    print(f"[CACHE] Init engine: {model_file} | RUL: {rul_method} | HI: {hi_method}")
+    return PredictionEngine(model_file, rul_method, hi_method)

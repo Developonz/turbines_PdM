@@ -37,8 +37,9 @@ app.index_string = '''
             .Select-menu-outer { background-color: #212529 !important; border: 1px solid #495057 !important; z-index: 1000 !important; }
             .col-id { width: 60px; color: #00d2be !important; font-weight: bold; }
             .col-name { width: auto; }
-            .col-model { width: 250px; }
-            .col-rul { width: 400px; }
+            .col-model { width: 230px; }
+            .col-rul { width: 280px; }
+            .col-hi { width: 260px; }
             .col-on { width: 50px; text-align: center; }
             .col-action { width: 50px; text-align: center; }
             .form-check-input:checked { background-color: #00d2be !important; border-color: #00d2be !important; }
@@ -59,8 +60,15 @@ app.index_string = '''
 
 # ── Список RUL-методов ────────────────────────────────────────────
 RUL_OPTIONS = get_available_rul_methods()
-# Быстрый lookup value → label для сохранения human-readable имени в конфиге
 _RUL_LABEL_MAP: dict = {opt["value"]: opt["label"] for opt in RUL_OPTIONS}
+
+# ── Список HI-методов ─────────────────────────────────────────────
+HI_METHOD_OPTIONS = [
+    {"label": "v1: MSE + EWMA (по умолчанию)",  "value": "v1"},
+    {"label": "v2: EWMA-вектор + MSE",          "value": "v2"},
+    {"label": "v3: Расстояние Махаланобиса",     "value": "v3"},
+]
+_HI_LABEL_MAP: dict = {opt["value"]: opt["label"] for opt in HI_METHOD_OPTIONS}
 
 
 # ── Таблица конфигурации ──────────────────────────────────────────
@@ -91,6 +99,15 @@ def render_table():
                 className="col-rul"
             ),
             html.Td(
+                dcc.Dropdown(
+                    options=HI_METHOD_OPTIONS,
+                    value=info.get('hi_method', 'v1'),
+                    id={'type': 'ed-hi', 'index': code},
+                    clearable=False,
+                ),
+                className="col-hi"
+            ),
+            html.Td(
                 html.Div(
                     dbc.Checklist(
                         options=[{"label": "", "value": 1}],
@@ -113,19 +130,21 @@ def render_table():
     return dbc.Table(
         [
             html.Thead(html.Tr([
-                html.Th("ID",       className="col-id"),
-                html.Th("Агрегат", className="col-name"),
-                html.Th("Модель",  className="col-model"),
+                html.Th("ID",         className="col-id"),
+                html.Th("Агрегат",   className="col-name"),
+                html.Th("Модель",    className="col-model"),
                 html.Th("Метод RUL", className="col-rul"),
-                html.Th("Вкл",     className="col-on"),
-                html.Th("",        className="col-action"),
+                html.Th("Метод HI",  className="col-hi"),
+                html.Th("Вкл",       className="col-on"),
+                html.Th("",          className="col-action"),
             ])),
             html.Tbody(rows),
             html.Tfoot(html.Tr([
                 html.Td(dbc.Input(id="add-id",   placeholder="ID",       size="sm"), className="col-id"),
                 html.Td(dbc.Input(id="add-name", placeholder="Название", size="sm"), className="col-name"),
-                html.Td(dcc.Dropdown(id="add-model", options=models, placeholder="Модель..."),  className="col-model"),
-                html.Td(dcc.Dropdown(id="add-rul",   options=RUL_OPTIONS, value="linear", clearable=False), className="col-rul"),
+                html.Td(dcc.Dropdown(id="add-model", options=models, placeholder="Модель..."),         className="col-model"),
+                html.Td(dcc.Dropdown(id="add-rul",   options=RUL_OPTIONS,      value="linear", clearable=False), className="col-rul"),
+                html.Td(dcc.Dropdown(id="add-hi",    options=HI_METHOD_OPTIONS, value="v1",    clearable=False), className="col-hi"),
                 html.Td(
                     html.Div(
                         dbc.Checklist(options=[{"label": "", "value": 1}], value=[1],
@@ -189,7 +208,7 @@ app.layout = html.Div([
                     html.Div(id="alert-out", className="mt-3"),
                 ]),
             ], className="admin-card shadow-lg mt-5 fade-in"),
-        ], style={'maxWidth': '1550px'}),
+        ], style={'maxWidth': '1650px'}),
     ], style={'display': 'none'}),
 ])
 
@@ -240,32 +259,34 @@ def handle_logout(n):
     [State({'type': 'ed-name',  'index': ALL}, 'value'),
      State({'type': 'ed-model', 'index': ALL}, 'value'),
      State({'type': 'ed-rul',   'index': ALL}, 'value'),
+     State({'type': 'ed-hi',    'index': ALL}, 'value'),
      State({'type': 'ed-on',    'index': ALL}, 'value'),
      State({'type': 'ed-name',  'index': ALL}, 'id')],
     prevent_initial_call=True,
 )
-def save_all(n, names, models, ruls, ons, ids):
+def save_all(n, names, models, ruls, his, ons, ids):
     if not n:
         return no_update, no_update
 
     new_conf = {}
     for i, id_obj in enumerate(ids):
-        code = id_obj['index']
+        code      = id_obj['index']
         rul_value = ruls[i] or 'linear'
+        hi_value  = his[i]  or 'v1'
         new_conf[code] = {
             "name":             names[i],
             "model":            models[i],
             "rul_method":       rul_value,
-            # Human-readable название метода (для внешних инструментов и логов)
             "rul_method_label": _RUL_LABEL_MAP.get(rul_value, rul_value),
+            "hi_method":        hi_value,
+            "hi_method_label":  _HI_LABEL_MAP.get(hi_value, hi_value),
             "enabled":          1 in ons[i],
         }
 
     success = save_admin_config(new_conf)
-    if success:
-        alert = dbc.Alert("Сохранено", color="success", duration=2000)
-    else:
-        alert = dbc.Alert("Ошибка записи конфига!", color="danger", duration=5000)
+    alert   = (dbc.Alert("Сохранено", color="success", duration=2000)
+               if success else
+               dbc.Alert("Ошибка записи конфига!", color="danger", duration=5000))
 
     return render_table(), alert
 
@@ -277,20 +298,24 @@ def save_all(n, names, models, ruls, ons, ids):
      State("add-name",  "value"),
      State("add-model", "value"),
      State("add-rul",   "value"),
+     State("add-hi",    "value"),
      State("add-on",    "value")],
     prevent_initial_call=True,
 )
-def add_entry(n, nid, nname, nmod, nrul, non):
+def add_entry(n, nid, nname, nmod, nrul, nhi, non):
     if not nid or not n:
         return no_update
 
     conf      = load_admin_config()
     rul_value = nrul or 'linear'
+    hi_value  = nhi  or 'v1'
     conf[nid] = {
         "name":             nname or nid,
         "model":            nmod,
         "rul_method":       rul_value,
         "rul_method_label": _RUL_LABEL_MAP.get(rul_value, rul_value),
+        "hi_method":        hi_value,
+        "hi_method_label":  _HI_LABEL_MAP.get(hi_value, hi_value),
         "enabled":          1 in non,
     }
     save_admin_config(conf)
