@@ -63,10 +63,13 @@ RUL_OPTIONS = get_available_rul_methods()
 _RUL_LABEL_MAP: dict = {opt["value"]: opt["label"] for opt in RUL_OPTIONS}
 
 # ── Список HI-методов ─────────────────────────────────────────────
+# v1: exp(-score/ref99)              — прямая нормировка, стабильно
+# v3: exp(-EWMA(score/ref99))        — сглаженная, рекомендуется для шумных данных
+# v2: Mahalanobis в пространстве остатков — учитывает корреляцию признаков
 HI_METHOD_OPTIONS = [
-    {"label": "v1: MSE + EWMA (по умолчанию)",  "value": "v1"},
-    {"label": "v2: EWMA-вектор + MSE",          "value": "v2"},
-    {"label": "v3: Расстояние Махаланобиса",     "value": "v3"},
+    {"label": "v1: Exp-нормировка (по умолчанию)",    "value": "v1"},
+    {"label": "v3: EWMA + Exp (сглаженная)",           "value": "v3"},
+    {"label": "v2: Расстояние Махаланобиса",           "value": "v2"},
 ]
 _HI_LABEL_MAP: dict = {opt["value"]: opt["label"] for opt in HI_METHOD_OPTIONS}
 
@@ -143,7 +146,7 @@ def render_table():
                 html.Td(dbc.Input(id="add-id",   placeholder="ID",       size="sm"), className="col-id"),
                 html.Td(dbc.Input(id="add-name", placeholder="Название", size="sm"), className="col-name"),
                 html.Td(dcc.Dropdown(id="add-model", options=models, placeholder="Модель..."),         className="col-model"),
-                html.Td(dcc.Dropdown(id="add-rul",   options=RUL_OPTIONS,      value="linear", clearable=False), className="col-rul"),
+                html.Td(dcc.Dropdown(id="add-rul",   options=RUL_OPTIONS,       value="linear", clearable=False), className="col-rul"),
                 html.Td(dcc.Dropdown(id="add-hi",    options=HI_METHOD_OPTIONS, value="v1",    clearable=False), className="col-hi"),
                 html.Td(
                     html.Div(

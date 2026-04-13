@@ -2,13 +2,10 @@ import dash_bootstrap_components as dbc
 from dash import html
 
 def info_card(title, value_id, unit=None, color="primary", icon=None):
-    """
-    Карточка KPI с цветной полосой слева.
-    """
+    """Карточка KPI с цветной полосой слева."""
     return dbc.Card([
         dbc.CardBody([
             html.H6(title, className="text-uppercase text-muted small mb-2"),
-            # ИСПРАВЛЕНО: html.Div вместо html.div
             html.Div([
                 html.H2(id=value_id, children="--", className=f"text-{color} mb-0", style={'fontWeight': '600'}),
                 html.Small(unit, className="text-muted ms-2") if unit else None

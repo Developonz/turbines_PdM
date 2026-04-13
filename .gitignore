@@ -5,7 +5,7 @@ models/
 notebooks/experiments_notebooks/
 notebooks/raw_data/
 notebooks/datasets_ready/
-notebooks/models_v4/
+notebooks/New folder/models_v4/
 notebooks/infout/
 notebooks/old
 
@@ -14,4 +14,6 @@ notebooks/old
 gen_password.py
 collect_py_files.py
 collected_python_files.txt
+all_code.txt
+all_code1.txt
 admin_map.json

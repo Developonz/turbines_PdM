@@ -88,9 +88,9 @@ header = dbc.Card(
 )
 
 kpi_row = dbc.Row([
-    dbc.Col(info_card("Health Index",    "hi-val",  "%",   "info"),    width=3),
+    dbc.Col(info_card("Health Index",      "hi-val",  "%",   "info"),    width=3),
     dbc.Col(info_card("RUL (Ост. ресурс)", "rul-val", "ч.", "warning"), width=3),
-    dbc.Col(info_card("Текущий статус", "stat-val",  None, "success"), width=6),
+    dbc.Col(info_card("Текущий статус",    "stat-val", None, "success"), width=6),
 ], className="mb-2 fixed-h")
 
 graphs_row = html.Div([
@@ -168,8 +168,6 @@ def _build_engine(conf: dict):
     """
     Централизованная фабрика движка: читает все параметры из conf
     и передаёт hi_method в get_cached_engine.
-
-    Использовать вместо прямых вызовов get_cached_engine во всех callback.
     """
     mtime = get_meta_mtime(conf['model'])
     return get_cached_engine(
@@ -317,10 +315,7 @@ def update_ui(idx, agg_code):
         engine = _build_engine(conf)
         df     = load_cached_dataset(engine.dataset_file)
 
-        # model_lookback покрывает:
-        #   - GRAPH_WINDOW_POINTS точек для отображения
-        #   - RUL_LOOKBACK точек для расчёта тренда деградации
-        #   - window_size + ewma_span: «разогрев» LSTM и EWMA
+        # model_lookback покрывает: окно отображения + RUL lookback + разогрев LSTM/EWMA
         model_lookback = (
             engine.window_size
             + engine.ewma_span
@@ -340,7 +335,9 @@ def update_ui(idx, agg_code):
             full_hi = all_hi[-overlap:] if len(all_hi) >= overlap else all_hi
             hi_now  = float(full_hi[-1])
 
-            rul_str, forecast_y = engine.get_rul(all_hi)
+            # Передаём временны́е метки в RUL для расчёта в реальных часах
+            timestamps = list(model_input_df['TimeValue']) if 'TimeValue' in model_input_df.columns else None
+            rul_str, forecast_y = engine.get_rul(all_hi, timestamps)
 
         # 3. Диагностика (недоступна для iForest — preds=None)
         diag_df = pd.DataFrame()

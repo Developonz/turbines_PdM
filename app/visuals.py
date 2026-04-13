@@ -1,10 +1,11 @@
 """
 visuals.py — функции построения графиков Plotly.
 
-Исправление разрыва HI → прогноз:
-  RUL-модели возвращают forecast_y[0] = значение на t+1, а не на t.
-  Решение: prepend текущего HI как нулевой точки кривой прогноза и
-  привязываем date_range к last_time — непрерывная линия без разрыва.
+Изменения:
+  1. Добавлена горизонтальная линия HI_WARNING_THR (порог предупреждения).
+  2. Исправление разрыва HI → прогноз: препендируем текущий HI как якорную
+     точку (forecast[0] = t+1, а не t).
+  3. Пороги из config, не хардкод.
 """
 
 import plotly.graph_objects as go
@@ -17,6 +18,8 @@ from config import (
     COLOR_ZONE_PLANNED,
     RUL_FAILURE_THR,
     RUL_CONFIDENCE_THR,
+    HI_WARNING_THR,
+    HI_CRITICAL_THR,
 )
 
 
@@ -37,7 +40,7 @@ def create_main_graph(
     df_view,
     hi_values,
     forecast_y=None,
-    curr_time=None,  # сохранено для обратной совместимости
+    curr_time=None,   # сохранено для обратной совместимости
 ) -> go.Figure:
     if df_view is None or df_view.empty:
         return go.Figure(layout=get_empty_layout())
@@ -78,14 +81,11 @@ def create_main_graph(
     ))
 
     # 3. Прогнозная кривая RUL
-    #
-    # ИСПРАВЛЕНИЕ РАЗРЫВА:
-    # RUL-методы возвращают forecast[0] = значение на шаге t+1 (не t).
     # Препендируем текущий HI как якорную точку на t=last_time,
-    # тогда кривая прогноза начинается точно там, где заканчивается HI.
+    # чтобы кривая прогноза начиналась точно там, где заканчивается HI.
     if forecast_y is not None and len(forecast_y) > 0:
-        last_time  = df_view['TimeValue'].iloc[-1]
-        hi_anchor  = float(hi_values[-1]) if hi_values else 100.0
+        last_time = df_view['TimeValue'].iloc[-1]
+        hi_anchor = float(hi_values[-1]) if hi_values else 100.0
 
         anchor_y = [hi_anchor] + list(forecast_y)
         fx = pd.date_range(start=last_time, periods=len(anchor_y), freq='h')
@@ -98,20 +98,38 @@ def create_main_graph(
             hoverinfo='skip',
         ))
 
-    # 4. Пороги (из config, не хардкод)
+    # 4. Пороги
     fig.add_hline(
         y=RUL_FAILURE_THR,
         line_dash="dash",
         line_color="#d9534f",
-        annotation_text=f"Порог отказа ({RUL_FAILURE_THR:.0f}%)",
+        annotation_text=f"Отказ ({RUL_FAILURE_THR:.0f}%)",
         annotation_position="bottom right",
         annotation_font_color="#d9534f",
+    )
+    fig.add_hline(
+        y=HI_CRITICAL_THR,
+        line_dash="dash",
+        line_color="#ff6b6b",
+        opacity=0.6,
+        annotation_text=f"Критично ({HI_CRITICAL_THR:.0f}%)",
+        annotation_position="bottom right",
+        annotation_font_color="#ff6b6b",
+    )
+    fig.add_hline(
+        y=HI_WARNING_THR,
+        line_dash="dot",
+        line_color="#f0ad4e",
+        opacity=0.7,
+        annotation_text=f"Предупреждение ({HI_WARNING_THR:.0f}%)",
+        annotation_position="top right",
+        annotation_font_color="#f0ad4e",
     )
     fig.add_hline(
         y=RUL_CONFIDENCE_THR,
         line_dash="dot",
         line_color="gray",
-        opacity=0.5,
+        opacity=0.4,
         annotation_text=f"Норма ({RUL_CONFIDENCE_THR:.0f}%)",
         annotation_position="top right",
         annotation_font_color="gray",
